@@ -31,7 +31,7 @@ var; her biri `// Sense Remote:` yorumuyla işaretli.
 | `SENSE_ALLOWLIST_FILE` | Son geçerli listenin dosyası (varsayılan `sense-allowlist.json`) |
 | `SENSE_ALLOWLIST_INTERVAL_S` | Çekme aralığı, sn (varsayılan 60) |
 | `SENSE_ONLINE_LIMIT_PER_MIN` | IP başına dakikada `OnlineRequest` (varsayılan 60) |
-| `SENSE_REQUEST_LIMIT_PER_MIN` | IP başına dakikada delik açma + aktarma isteği (varsayılan 120) |
+| `SENSE_REQUEST_LIMIT_PER_MIN` | IP başına dakikada **başarısız** delik açma + aktarma isteği (varsayılan 120; ulaşılabilen hedef sayılmaz) |
 | `SENSE_UUID_SOCKET` | hbbs → hbbr kanalı (varsayılan `sense-uuid.sock`; ikisinde aynı) |
 
 Bu depoda sır yok: belirteç yalnız sunucuda, şifre yöneticisinden yazılır; test anahtarları her
