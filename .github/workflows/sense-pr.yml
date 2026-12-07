@@ -1,0 +1,66 @@
+# Sense Remote: PR check and Linux build of the patched hbbs / hbbr.
+# - "PR kontrolu": unit tests + end-to-end allowlist tests (real hbbs/hbbr + fake panel, test key
+#   generated per run). No secret is used. Every action is pinned to a commit (O2).
+# - "Derleme linux-amd64": release binaries + SHA256SUMS as an artifact (what tr1 installs).
+name: sense-pr
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sense-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: PR kontrolu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-12-07)
+        with:
+          toolchain: "1.90"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Testler
+        run: cargo test --locked -- --nocapture --test-threads=2
+
+  build:
+    name: Derleme linux-amd64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-12-07)
+        with:
+          toolchain: "1.90"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Derle
+        run: cargo build --release --locked --bin hbbs --bin hbbr
+      - name: Paketle
+        run: |
+          mkdir -p out
+          cp target/release/hbbs target/release/hbbr out/
+          cd out
+          sha256sum hbbs hbbr > SHA256SUMS
+          cat SHA256SUMS
+          ./hbbs --version
+          ./hbbr --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sense-remote-server-linux-amd64-${{ github.sha }}
+          path: out/
+          retention-days: 30

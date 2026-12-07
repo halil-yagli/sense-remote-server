@@ -48,6 +48,8 @@ const BLOCKLIST_FILE: &str = "blocklist.txt";
 #[tokio::main(flavor = "multi_thread")]
 pub async fn start(port: &str, key: &str) -> ResultType<()> {
     let key = get_server_sk(key);
+    // Sense Remote: start the relay uuid gate (off unless SENSE_ALLOWLIST_MODE is set).
+    crate::sense::hbbr_init()?;
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -429,6 +431,10 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 if !key.is_empty() && rf.licence_key != key {
                     log::warn!("Relay authentication failed from {} - invalid key", addr);
+                    return;
+                }
+                // Sense Remote: K6 — pair only uuids hbbs reported for an allowed request.
+                if !crate::sense::relay_uuid_admitted(&rf.uuid, addr).await {
                     return;
                 }
                 if !rf.uuid.is_empty() {
