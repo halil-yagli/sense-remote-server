@@ -673,9 +673,10 @@ pub fn relay_response(
     target_ips: &[IpAddr],
     answer_uuid: &str,
     answer_id: &str,
+    ws: bool,
 ) {
     let Some(g) = hbbs() else { return };
-    match limits::relay_uuid_for(pending, responder.ip(), target_ips, answer_uuid, answer_id) {
+    match limits::relay_uuid_for(pending, responder.ip(), target_ips, answer_uuid, answer_id, ws) {
         Ok(uuid) => {
             if let Ok(mut p) = g.pending.lock() {
                 p.remove(pending.requester);

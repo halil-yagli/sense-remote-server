@@ -516,7 +516,7 @@ impl RendezvousServer {
                 }
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
-                    // Sense Remote: K6 — tell hbbr the uuid of a genuine answer to an allowed request.
+                    // Sense Remote: K6 — tell hbbr the uuid of a genuine answer to an allowed request (never over WebSocket).
                     if let Some(p) = crate::sense::pending_relay_request(addr_b) {
                         let mut ips = Vec::new();
                         if let Some(peer) = self.pm.get_in_memory(&p.target).await {
@@ -524,7 +524,7 @@ impl RendezvousServer {
                             ips.push(peer.socket_addr.ip());
                             ips.extend(peer.info.ip.parse::<IpAddr>().ok());
                         }
-                        crate::sense::relay_response(&p, addr, &ips, &rr.uuid, rr.id());
+                        crate::sense::relay_response(&p, addr, &ips, &rr.uuid, rr.id(), ws);
                     }
                     rr.socket_addr = Default::default();
                     let id = rr.id();

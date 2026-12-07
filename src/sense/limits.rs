@@ -264,6 +264,9 @@ impl PendingRelays {
 }
 
 /// Which uuid (if any) a relay answer may open at hbbr.
+/// - Never from a WebSocket answer: its address comes from the client-written `X-Real-IP` /
+///   `X-Forwarded-For` header, so the address check below would mean nothing (our clients use
+///   plain TCP).
 /// - The answer must come from the target's own registered address (one of `target_ips`).
 /// - `RequestRelay`: the uuid is the one the requester sent (the answer carries none).
 /// - `PunchHoleRequest`: the uuid is the one in the answer; when the answer names an id, it must
@@ -274,7 +277,11 @@ pub fn relay_uuid_for(
     target_ips: &[IpAddr],
     answer_uuid: &str,
     answer_id: &str,
+    ws: bool,
 ) -> Result<String, &'static str> {
+    if ws {
+        return Err("websocket_yaniti");
+    }
     let responder = ip_key_exact(responder);
     if !target_ips.iter().any(|ip| ip_key_exact(*ip) == responder) {
         return Err("yanit_hedef_ipsinden_degil");
@@ -534,23 +541,32 @@ mod tests {
         let host = [ip("::ffff:5.5.5.5")];
         // RequestRelay: uuid from the request, answer from the host's IP.
         assert_eq!(
-            relay_uuid_for(&pend(Some(u)), ip("5.5.5.5"), &host, "", ""),
+            relay_uuid_for(&pend(Some(u)), ip("5.5.5.5"), &host, "", "", false),
             Ok(u.to_owned())
+        );
+        // Over WebSocket, never: the address may be a forged header.
+        assert_eq!(
+            relay_uuid_for(&pend(Some(u)), ip("5.5.5.5"), &host, "", "", true),
+            Err("websocket_yaniti")
+        );
+        assert_eq!(
+            relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, u, "111111111", true),
+            Err("websocket_yaniti")
         );
         // PunchHole: uuid from the answer.
         assert_eq!(
-            relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, u, "111111111"),
+            relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, u, "111111111", false),
             Ok(u.to_owned())
         );
         // Answer from somewhere else.
-        assert!(relay_uuid_for(&pend(Some(u)), ip("6.6.6.6"), &host, "", "").is_err());
+        assert!(relay_uuid_for(&pend(Some(u)), ip("6.6.6.6"), &host, "", "", false).is_err());
         // Answer for another id.
-        assert!(relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, u, "222").is_err());
+        assert!(relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, u, "222", false).is_err());
         // Different uuid than requested.
         let other = "11111111-2222-3333-4444-555555555555";
-        assert!(relay_uuid_for(&pend(Some(u)), ip("5.5.5.5"), &host, other, "").is_err());
-        assert!(relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, "", "").is_err());
-        assert!(relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, "a b c d e f", "").is_err());
+        assert!(relay_uuid_for(&pend(Some(u)), ip("5.5.5.5"), &host, other, "", false).is_err());
+        assert!(relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, "", "", false).is_err());
+        assert!(relay_uuid_for(&pend(None), ip("5.5.5.5"), &host, "a b c d e f", "", false).is_err());
     }
 
     #[test]
