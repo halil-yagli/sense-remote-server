@@ -1,5 +1,6 @@
 //! Sense Remote: small in-memory tables, pure (the caller passes `now`).
 //! - `RateLimiter`: `OnlineRequest` per source network (SR-3).
+//! - `FailureGate`: failed punch / relay requests per source, with a penalty (O3, Y-a).
 //! - `PendingRelays`: hbbs remembers which allowed request a relay answer belongs to (K6).
 //! - `UuidRegistry`: hbbr's list of relay uuids hbbs authorized (K6).
 
@@ -127,6 +128,48 @@ impl RateLimiter {
         e.1 = e.1.saturating_add(1);
         e.1 <= self.limit
     }
+
+    /// Is the key over its limit in the current window? Counts nothing.
+    pub fn over(&self, ip: IpAddr, now: Instant) -> bool {
+        self.map
+            .get(&ip_key(ip))
+            .map_or(false, |(start, n)| now.duration_since(*start) < self.window && *n > self.limit)
+    }
+}
+
+/// O3 / Y-a: failed punch / relay requests per source network. Past the limit the source is
+/// penalized for the rest of the window: every request (listed or not) looks like an unknown id,
+/// so listed online ids cannot be enumerated either.
+/// - Plain TCP failures penalize the source for all requests. A TCP source address cannot be
+///   forged, so nobody can lock an office address out from elsewhere. (hbbs 1.1.16 does not take
+///   punch / relay requests over UDP at all.)
+/// - WebSocket failures carry an address from the `X-Real-IP` / `X-Forwarded-For` header, which a
+///   client can write itself; they are counted apart and only penalize WebSocket requests.
+pub struct FailureGate {
+    tcp: RateLimiter,
+    ws: RateLimiter,
+}
+
+impl FailureGate {
+    pub fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            tcp: RateLimiter::new(limit, window),
+            ws: RateLimiter::new(limit, window),
+        }
+    }
+
+    pub fn penalized(&self, ip: IpAddr, ws: bool, now: Instant) -> bool {
+        self.tcp.over(ip, now) || (ws && self.ws.over(ip, now))
+    }
+
+    /// Counts one failure; false once the source is over its limit.
+    pub fn fail(&mut self, ip: IpAddr, ws: bool, now: Instant) -> bool {
+        if ws {
+            self.ws.hit(ip, now)
+        } else {
+            self.tcp.hit(ip, now)
+        }
+    }
 }
 
 /// An allowed punch-hole / relay request, waiting for the target's relay answer.
@@ -141,9 +184,14 @@ pub struct PendingRelay {
     at: Instant,
 }
 
+/// Y-b: at most this many pending requests per source network.
+pub const PENDING_PER_IP: usize = 32;
+
 pub struct PendingRelays {
     ttl: Duration,
     map: AgedMap<SocketAddr, PendingRelay>,
+    /// Pending requests of each source network (`ip_key`): requester address and time noted.
+    per_ip: AgedMap<IpAddr, Vec<(SocketAddr, Instant)>>,
 }
 
 impl PendingRelays {
@@ -151,10 +199,38 @@ impl PendingRelays {
         Self {
             ttl,
             map: AgedMap::new(MAX_ENTRIES),
+            per_ip: AgedMap::new(MAX_ENTRIES),
         }
     }
 
-    pub fn note(&mut self, from: SocketAddr, target: &str, uuid: Option<&str>, now: Instant) {
+    /// Remembers an allowed request. False (nothing noted) when the source network already has
+    /// `PENDING_PER_IP` fresh pending requests (Y-b).
+    pub fn note(
+        &mut self,
+        from: SocketAddr,
+        target: &str,
+        uuid: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        let key = ip_key(from.ip());
+        if !self.per_ip.contains_key(&key) {
+            self.per_ip.insert(key, Vec::new());
+        }
+        let (ttl, map) = (self.ttl, &self.map);
+        let Some(mine) = self.per_ip.get_mut(&key) else {
+            return false;
+        };
+        // At most PENDING_PER_IP + 1 entries: answered, evicted and expired ones go first.
+        mine.retain(|(a, at)| {
+            now.duration_since(*at) < ttl && map.get(a).map_or(false, |p| p.at == *at)
+        });
+        if let Some(e) = mine.iter_mut().find(|(a, _)| *a == from) {
+            e.1 = now;
+        } else if mine.len() >= PENDING_PER_IP {
+            return false;
+        } else {
+            mine.push((from, now));
+        }
         self.map.insert(
             from,
             PendingRelay {
@@ -164,6 +240,7 @@ impl PendingRelays {
                 at: now,
             },
         );
+        true
     }
 
     /// The request the relay answer for `requester` belongs to, if still fresh. It stays in the
@@ -321,6 +398,57 @@ mod tests {
         assert!(p.get(a, t0).is_none());
         p.note(a, "111", Some("u"), t0);
         assert!(p.get(a, t0 + Duration::from_secs(31)).is_none());
+    }
+
+    #[test]
+    fn failure_gate_penalty_and_websocket_apart() {
+        let t0 = Instant::now();
+        let w = Duration::from_secs(60);
+        let mut g = FailureGate::new(3, w);
+        let office = ip("5.5.5.5");
+        // WebSocket failures (header address, can be forged) never penalize plain TCP.
+        for _ in 0..10 {
+            g.fail(office, true, t0);
+        }
+        assert!(!g.penalized(office, false, t0));
+        assert!(g.penalized(office, true, t0));
+        // Plain TCP: 3 failures pass, the 4th penalizes the source for both, until the window ends.
+        let scanner = ip("6.6.6.6");
+        for _ in 0..3 {
+            assert!(g.fail(scanner, false, t0));
+        }
+        assert!(!g.penalized(scanner, false, t0));
+        assert!(!g.fail(scanner, false, t0));
+        assert!(g.penalized(scanner, false, t0 + Duration::from_secs(59)));
+        assert!(g.penalized(scanner, true, t0));
+        assert!(!g.penalized(scanner, false, t0 + w));
+    }
+
+    #[test]
+    fn pending_per_ip_cap() {
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let mut p = PendingRelays::new(ttl);
+        let at = |ip: &str, port: u16| SocketAddr::new(ip.parse().unwrap(), port);
+        for port in 0..PENDING_PER_IP as u16 {
+            assert!(p.note(at("7.7.7.7", port), "111", None, t0));
+        }
+        // The 33rd from the same network is not noted; a re-note of a known one is.
+        assert!(!p.note(at("7.7.7.7", 999), "111", None, t0));
+        assert!(p.get(at("7.7.7.7", 999), t0).is_none());
+        assert!(p.note(at("7.7.7.7", 0), "111", None, t0));
+        // Another network is not affected; IPv6 counts per /64.
+        assert!(p.note(at("8.8.8.8", 1), "111", None, t0));
+        for port in 0..PENDING_PER_IP as u16 {
+            let a = SocketAddr::new(format!("2001:db8::{port:x}").parse().unwrap(), 1);
+            assert!(p.note(a, "111", None, t0));
+        }
+        assert!(!p.note(at("2001:db8::ffff", 1), "111", None, t0));
+        // An answered request frees its place; expired ones free theirs too.
+        p.remove(at("7.7.7.7", 5));
+        assert!(p.note(at("7.7.7.7", 999), "111", None, t0));
+        assert!(!p.note(at("7.7.7.7", 1000), "111", None, t0));
+        assert!(p.note(at("7.7.7.7", 1000), "111", None, t0 + ttl));
     }
 
     #[test]

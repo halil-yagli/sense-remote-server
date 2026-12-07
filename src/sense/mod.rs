@@ -20,7 +20,7 @@ mod uuid_channel;
 
 use allowlist::{Allowlist, Expect, TrustedKey};
 use hbb_common::{bail, log, tokio, ResultType};
-use limits::{PendingRelay, PendingRelays, RateLimiter, UuidRegistry};
+use limits::{FailureGate, PendingRelay, PendingRelays, RateLimiter, UuidRegistry};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -229,6 +229,7 @@ struct Stats {
     online_hidden: AtomicU64,
     online_limited: AtomicU64,
     requests_limited: AtomicU64,
+    pending_limited: AtomicU64,
     list_refused: AtomicU64,
     uuid_ok: AtomicU64,
     uuid_refused: AtomicU64,
@@ -258,7 +259,7 @@ struct HbbsGate {
     cfg: HbbsConfig,
     list: RwLock<Option<Arc<Allowlist>>>,
     online: Mutex<RateLimiter>,
-    requests: Mutex<RateLimiter>,
+    requests: Mutex<FailureGate>,
     pending: Mutex<PendingRelays>,
     uuid_out: Option<uuid_channel::Sender>,
     stats: Stats,
@@ -275,13 +276,12 @@ impl HbbsGate {
         self.list.read().ok().and_then(|l| l.clone())
     }
 
-    /// `Some(listed)` when a list is loaded, `None` before the first valid list.
-    /// O3 / Y2: counts one failed punch / relay request from `from`; false once over the limit.
-    fn count_failure(&self, from: SocketAddr) -> bool {
+    /// O3 / Y-a: counts one failed punch / relay request from `from`; false once over the limit.
+    fn count_failure(&self, from: SocketAddr, ws: bool) -> bool {
         let ok = self
             .requests
             .lock()
-            .map(|mut r| r.hit(from.ip(), Instant::now()))
+            .map(|mut r| r.fail(from.ip(), ws, Instant::now()))
             .unwrap_or(true);
         if !ok {
             bump(&self.stats.requests_limited);
@@ -289,6 +289,15 @@ impl HbbsGate {
         ok
     }
 
+    /// Y-a: is `from` past the failure limit in the current window?
+    fn penalized(&self, from: SocketAddr, ws: bool) -> bool {
+        self.requests
+            .lock()
+            .map(|r| r.penalized(from.ip(), ws, Instant::now()))
+            .unwrap_or(false)
+    }
+
+    /// `Some(listed)` when a list is loaded, `None` before the first valid list.
     fn listed(&self, id: &str) -> Option<bool> {
         self.current().map(|l| l.contains(id))
     }
@@ -321,7 +330,7 @@ pub fn hbbs_init() -> ResultType<()> {
     let stored = load_stored(&cfg);
     let gate = HbbsGate {
         online: Mutex::new(RateLimiter::new(cfg.online_limit, Duration::from_secs(60))),
-        requests: Mutex::new(RateLimiter::new(cfg.request_limit, Duration::from_secs(60))),
+        requests: Mutex::new(FailureGate::new(cfg.request_limit, Duration::from_secs(60))),
         pending: Mutex::new(PendingRelays::new(PENDING_TTL)),
         list: RwLock::new(stored.map(Arc::new)),
         uuid_out,
@@ -524,7 +533,7 @@ async fn hbbs_summary_loop() {
         let pending = g.pending.lock().map(|p| p.len()).unwrap_or(0);
         g.stats.details.store(0, Ordering::Relaxed);
         log::info!(
-            "Sense izin ozeti: kip={} seq={} kimlik={} yas_dk={} eski={} | delik_ret={} aktarma_ret={} istek_sinir={} cevrimici_gizli={} cevrimici_sinir={} uuid_onay={} uuid_ret={} uuid_iletilemedi={} liste_kurulmadi={} bekleyen={}",
+            "Sense izin ozeti: kip={} seq={} kimlik={} yas_dk={} eski={} | delik_ret={} aktarma_ret={} istek_sinir={} cevrimici_gizli={} cevrimici_sinir={} uuid_onay={} uuid_ret={} uuid_iletilemedi={} liste_kurulmadi={} bekleyen_sinir={} bekleyen={}",
             g.cfg.mode.name(),
             seq,
             n,
@@ -539,6 +548,7 @@ async fn hbbs_summary_loop() {
             take(&g.stats.uuid_refused),
             take(&g.stats.uuid_send_failed),
             take(&g.stats.list_refused),
+            take(&g.stats.pending_limited),
             pending,
         );
         if list.is_none() {
@@ -562,14 +572,20 @@ pub fn shrinks_too_much(current: Option<usize>, new: usize) -> bool {
 }
 
 /// K5: may hbbs pass a punch-hole / relay request on to `id`? Off → always.
-/// A listed target is never rate limited (Y2): only failures count, so requests forged from an
-/// office address cannot lock its real connections out.
-pub fn target_allowed(kind: Kind, id: &str, from: SocketAddr) -> bool {
+/// O3 / Y-a: only failures count; a source past the limit gets "no such id" for every target for
+/// the rest of the window (see `limits::FailureGate`; `ws`: the request came over WebSocket).
+pub fn target_allowed(kind: Kind, id: &str, from: SocketAddr, ws: bool) -> bool {
     let Some(g) = hbbs() else { return true };
+    if g.penalized(from, ws) {
+        bump(&g.stats.requests_limited);
+        if g.cfg.mode == Mode::Enforce {
+            return false;
+        }
+    }
     if g.listed(id) == Some(true) {
         return true;
     }
-    g.count_failure(from);
+    g.count_failure(from, ws);
     bump(match kind {
         Kind::Punch => &g.stats.punch_denied,
         Kind::Relay => &g.stats.relay_denied,
@@ -590,13 +606,13 @@ pub fn target_allowed(kind: Kind, id: &str, from: SocketAddr) -> bool {
 /// O3 / Y2: a listed target was not reachable (offline or never registered). Counts the failure;
 /// true when the answer must look like an unknown id, so that past the limit a source can no
 /// longer tell "listed but offline" from "not listed" (no enumeration). Off → false.
-pub fn failed_request(from: SocketAddr, id: &str) -> bool {
+pub fn failed_request(from: SocketAddr, id: &str, ws: bool) -> bool {
     let Some(g) = hbbs() else { return false };
     if g.listed(id) != Some(true) {
         // Already counted by `target_allowed` (yalniz-uyar lets unlisted requests through).
         return false;
     }
-    !g.count_failure(from) && g.cfg.mode == Mode::Enforce
+    !g.count_failure(from, ws) && g.cfg.mode == Mode::Enforce
 }
 
 /// SR-3: rate limit per source network. Off → always.
@@ -624,11 +640,18 @@ pub fn online_visible(index: usize, id: &str) -> bool {
     g.cfg.mode == Mode::Warn
 }
 
-/// K6: remember an allowed request so its relay answer can be matched.
+/// K6: remember an allowed request so its relay answer can be matched. Y-b: at most
+/// `limits::PENDING_PER_IP` pending requests per source network; past that nothing is noted
+/// (its relay answer then opens nothing at hbbr in `uygula`).
 pub fn note_relay_request(from: SocketAddr, target: &str, uuid: Option<&str>) {
     let Some(g) = hbbs() else { return };
-    if let Ok(mut p) = g.pending.lock() {
-        p.note(hbb_common::try_into_v4(from), target, uuid, Instant::now());
+    let noted = g
+        .pending
+        .lock()
+        .map(|mut p| p.note(hbb_common::try_into_v4(from), target, uuid, Instant::now()))
+        .unwrap_or(true);
+    if !noted {
+        bump(&g.stats.pending_limited);
     }
 }
 
