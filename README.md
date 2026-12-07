@@ -1,35 +1,46 @@
-# RustDesk Server Program
+# Sense Remote bağlantı sunucusu
 
-[![build](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml/badge.svg)](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml)
+Sense Remote'un kimlik (ID) ve aktarma sunucusu. **RustDesk Server**'ın
+([rustdesk/rustdesk-server](https://github.com/rustdesk/rustdesk-server), sürüm 1.1.16) çatalıdır;
+lisansı **AGPL-3.0** ([LICENSE](LICENSE)). Özgün belge: [README.upstream.md](README.upstream.md).
 
-[**Download**](https://github.com/rustdesk/rustdesk-server/releases)
+## Bu çatalda ne değişti
 
-[**Manual**](https://rustdesk.com/docs/en/self-host/)
+Yalnız bir ek var: **panel izin listesi** (`src/sense/`). Özgün dosyalarda yalnız çağrı noktaları
+var; her biri `// Sense Remote:` yorumuyla işaretli.
 
-[**FAQ**](https://github.com/rustdesk/rustdesk/wiki/FAQ)
+- **hbbs** panelden imzalı izin listesini (yalnız RustDesk kimlikleri) dakikada bir çeker, imzayı
+  panelin açık anahtarıyla (Ed25519) doğrular, son geçerli listeyi diske yazar.
+  `PunchHoleRequest`, `RequestRelay` ve `OnlineRequest`'i yalnız hedef kimlik listedeyse yanıtlar.
+  `OnlineRequest` kaynak IP başına hız sınırlıdır.
+- **hbbr** yalnız hbbs'in bildirdiği aktarma `uuid`'lerini eşleştirir (aynı makinede, Unix soketi).
+- Liste alınamazsa ya da reddedilirse son geçerli liste kullanılır; liste 24 saatten eskiyse
+  günlüğe uyarı yazılır.
 
-[**How to migrate OSS to Pro**](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/installscript/#convert-from-open-source)
+## Ayarlar (ortam değişkenleri)
 
-Self-host your own RustDesk server, it is free and open source.
+| Değişken | Anlamı |
+| --- | --- |
+| `SENSE_ALLOWLIST_MODE` | `kapali` (varsayılan; özgün davranış), `yalniz-uyar` (hiçbir şey engellenmez, engellenecek olan günlüğe yazılır), `uygula` |
+| `SENSE_ALLOWLIST_URL` | Panelin izin listesi adresi (`https://…/api/relay/allowlist`) |
+| `RELAY_ALLOWLIST_TOKEN_FILE` | Erişim belirtecinin durduğu dosya (önerilen; systemd `LoadCredential`) |
+| `RELAY_ALLOWLIST_TOKEN` | Belirtecin kendisi (dosya yoksa) |
+| `SENSE_PANEL_KEYS` | Panelin açık anahtar(lar)ı: `<k>=<ham anahtar, base64url>` |
+| `SENSE_ALLOWLIST_ISS` | Beklenen yayımcı; verilmezse adresin alan adı |
+| `SENSE_ALLOWLIST_FILE` | Son geçerli listenin dosyası (varsayılan `sense-allowlist.json`) |
+| `SENSE_ALLOWLIST_INTERVAL_S` | Çekme aralığı, sn (varsayılan 60) |
+| `SENSE_ONLINE_LIMIT_PER_MIN` | IP başına dakikada `OnlineRequest` (varsayılan 60) |
+| `SENSE_UUID_SOCKET` | hbbs → hbbr kanalı (varsayılan `sense-uuid.sock`; ikisinde aynı) |
 
-## How to build manually
+Bu depoda sır yok: belirteç yalnız sunucuda, şifre yöneticisinden yazılır; test anahtarları her
+test çalışmasında yeniden üretilir.
 
-```bash
-cargo build --release
+## Derleme ve test
+
+```
+cargo test --locked
+cargo build --release --locked --bin hbbs --bin hbbr
 ```
 
-Three executables will be generated in target/release.
-
-- hbbs - RustDesk ID/Rendezvous server
-- hbbr - RustDesk relay server
-- rustdesk-utils - RustDesk CLI utilities
-
-You can find updated binaries on the [Releases](https://github.com/rustdesk/rustdesk-server/releases) page.
-
-If you want extra features, [RustDesk Server Pro](https://rustdesk.com/pricing.html) might suit you better.
-
-If you want to develop your own server, [rustdesk-server-demo](https://github.com/rustdesk/rustdesk-server-demo) might be a better and simpler start for you than this repo.
-
-## Installation
-
-Please follow this [doc](https://rustdesk.com/docs/en/self-host/rustdesk-server-oss/)
+GitHub Actions (`.github/workflows/sense-pr.yml`): `PR kontrolu` (birim + uçtan uca testler) ve
+`Derleme linux-amd64` (ikililer + `SHA256SUMS`).

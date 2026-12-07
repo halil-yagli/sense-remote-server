@@ -1,0 +1,53 @@
+{
+  "note": "TEST KEY ONLY (seed 32 x 0x2a). Signed with node:crypto the way the panel signs.",
+  "keys": "b600306cfa76723f=GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE",
+  "iss": "remote.example",
+  "now_s": 1800000100,
+  "cases": [
+    {
+      "name": "valid",
+      "envelope": {
+        "k": "b600306cfa76723f",
+        "p": "eyJleHAiOjE4MDAwODY0MDAsImlhdCI6MTgwMDAwMDAwMCwiaWRzIjpbIjEyMzQ1Njc4OSIsIjk4NzY1NDMyMSIsImFiY19ERUYtMSJdLCJpc3MiOiJyZW1vdGUuZXhhbXBsZSIsInNlcSI6NywidHlwIjoicmVsYXktYWxsb3dsaXN0IiwidiI6MX0",
+        "s": "RQtmsb5EICtXb169XBqGuxmVDszGTw4K_SGLAX4inbjtIYOHxtYm1ON_tffPNblOSjoWYpktOTjJaBJNJp12Ag"
+      },
+      "last_seq": 7,
+      "result": "ok",
+      "ids": [
+        "123456789",
+        "987654321",
+        "abc_DEF-1"
+      ]
+    },
+    {
+      "name": "payload_swapped",
+      "envelope": {
+        "k": "b600306cfa76723f",
+        "p": "eyJleHAiOjE4MDAwODY0MDAsImlhdCI6MTgwMDAwMDAwMCwiaWRzIjpbIjEyMzQ1Njc4OSIsIjk4NzY1NDMyMSIsIjk5OTk5OTk5OSIsImFiY19ERUYtMSJdLCJpc3MiOiJyZW1vdGUuZXhhbXBsZSIsInNlcSI6NywidHlwIjoicmVsYXktYWxsb3dsaXN0IiwidiI6MX0",
+        "s": "RQtmsb5EICtXb169XBqGuxmVDszGTw4K_SGLAX4inbjtIYOHxtYm1ON_tffPNblOSjoWYpktOTjJaBJNJp12Ag"
+      },
+      "last_seq": 0,
+      "result": "bad_signature"
+    },
+    {
+      "name": "replayed",
+      "envelope": {
+        "k": "b600306cfa76723f",
+        "p": "eyJleHAiOjE4MDAwODY0MDAsImlhdCI6MTgwMDAwMDAwMCwiaWRzIjpbIjEyMzQ1Njc4OSIsIjk4NzY1NDMyMSIsImFiY19ERUYtMSJdLCJpc3MiOiJyZW1vdGUuZXhhbXBsZSIsInNlcSI6NywidHlwIjoicmVsYXktYWxsb3dsaXN0IiwidiI6MX0",
+        "s": "RQtmsb5EICtXb169XBqGuxmVDszGTw4K_SGLAX4inbjtIYOHxtYm1ON_tffPNblOSjoWYpktOTjJaBJNJp12Ag"
+      },
+      "last_seq": 8,
+      "result": "replayed"
+    },
+    {
+      "name": "wrong_issuer",
+      "envelope": {
+        "k": "b600306cfa76723f",
+        "p": "eyJleHAiOjE4MDAwODY0MDAsImlhdCI6MTgwMDAwMDAwMCwiaWRzIjpbIjEyMzQ1Njc4OSIsIjk4NzY1NDMyMSIsImFiY19ERUYtMSJdLCJpc3MiOiJvdGhlci5leGFtcGxlIiwic2VxIjo3LCJ0eXAiOiJyZWxheS1hbGxvd2xpc3QiLCJ2IjoxfQ",
+        "s": "xdfP7FeBuQg9fti_mCbB1AZ-AzvR-f2P4XMhe-iUpEVh9jImmYaR5liQ1T6DwP7sqNTEuev7skpL7fiuHs9iBQ"
+      },
+      "last_seq": 0,
+      "result": "wrong_issuer"
+    }
+  ]
+}

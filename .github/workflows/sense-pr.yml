@@ -1,0 +1,66 @@
+# Sense Remote: PR check and Linux build of the patched hbbs / hbbr.
+# - "PR kontrolu": unit tests + end-to-end allowlist tests (real hbbs/hbbr + fake panel, test key
+#   generated per run). No secret is used.
+# - "Derleme linux-amd64": release binaries + SHA256SUMS as an artifact (what tr1 installs).
+name: sense-pr
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sense-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: PR kontrolu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.90"
+      - uses: Swatinem/rust-cache@v2
+      - name: Testler
+        run: cargo test --locked -- --nocapture --test-threads=2
+
+  build:
+    name: Derleme linux-amd64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.90"
+      - uses: Swatinem/rust-cache@v2
+      - name: Derle
+        run: cargo build --release --locked --bin hbbs --bin hbbr
+      - name: Paketle
+        run: |
+          mkdir -p out
+          cp target/release/hbbs target/release/hbbr out/
+          cd out
+          sha256sum hbbs hbbr > SHA256SUMS
+          cat SHA256SUMS
+          ./hbbs --version
+          ./hbbr --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sense-remote-server-linux-amd64-${{ github.sha }}
+          path: out/
+          retention-days: 30

@@ -104,6 +104,8 @@ impl RendezvousServer {
         let nat_port = port - 1;
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
+        // Sense Remote: start the allowlist gate (off unless SENSE_ALLOWLIST_MODE is set).
+        crate::sense::hbbs_init()?;
         log::info!("serial={}", serial);
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
         log::info!("Listening on tcp/udp :{}", port);
@@ -495,6 +497,11 @@ impl RendezvousServer {
                     if let Some(sink) = sink.take() {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                     }
+                    // Sense Remote: K5 — relay only to a listed target; K6 — remember the uuid.
+                    if !crate::sense::target_allowed(crate::sense::Kind::Relay, &rf.id, addr) {
+                        return true;
+                    }
+                    crate::sense::note_relay_request(addr, &rf.id, Some(&rf.uuid));
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
                         rf.socket_addr = AddrMangle::encode(addr).into();
@@ -506,6 +513,16 @@ impl RendezvousServer {
                 }
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
+                    // Sense Remote: K6 — tell hbbr the uuid of a genuine answer to an allowed request.
+                    if let Some(p) = crate::sense::take_relay_request(addr_b) {
+                        let mut ips = Vec::new();
+                        if let Some(peer) = self.pm.get_in_memory(&p.target).await {
+                            let peer = peer.read().await;
+                            ips.push(peer.socket_addr.ip());
+                            ips.extend(peer.info.ip.parse::<IpAddr>().ok());
+                        }
+                        crate::sense::relay_response(&p, addr, &ips, &rr.uuid, rr.id());
+                    }
                     rr.socket_addr = Default::default();
                     let id = rr.id();
                     if !id.is_empty() {
@@ -688,6 +705,16 @@ impl RendezvousServer {
             });
             return Ok((msg_out, None));
         }
+        // Sense Remote: K5 — punch holes only to a listed target (unlisted looks nonexistent).
+        if !crate::sense::target_allowed(crate::sense::Kind::Punch, &ph.id, addr) {
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_punch_hole_response(PunchHoleResponse {
+                failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
+                ..Default::default()
+            });
+            return Ok((msg_out, None));
+        }
+        crate::sense::note_relay_request(addr, &ph.id, None);
         let id = ph.id;
         // punch hole request from A, relay to B,
         // check if in same intranet first,
@@ -789,6 +816,10 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
+            // Sense Remote: SR-3 — unlisted ids look offline.
+            if !crate::sense::online_visible(i, peer_id) {
+                continue;
+            }
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
                 let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
                 // bytes index from left to right
@@ -1122,6 +1153,10 @@ impl RendezvousServer {
                             stream.send(&msg_out).await.ok();
                         }
                         Some(rendezvous_message::Union::OnlineRequest(or)) => {
+                            // Sense Remote: SR-3 — rate limit per source network.
+                            if !crate::sense::online_request_allowed(addr) {
+                                return;
+                            }
                             allow_err!(rs.handle_online_request(&mut stream, or.peers).await);
                         }
                         _ => {}
