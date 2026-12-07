@@ -779,7 +779,7 @@ fn kurulu_aktarma_liste_degisince_surer() {
     });
 }
 
-/// O3: punch / relay requests are rate limited per IP. O5: an empty or halved list is not taken.
+/// O3 / Y2: failed punch / relay requests are rate limited per IP, reachable ones never. O5: an empty or halved list is not taken.
 #[test]
 fn istek_siniri_ve_kuculen_liste() {
     rt().block_on(async {
@@ -811,11 +811,15 @@ fn istek_siniri_ve_kuculen_liste() {
         assert!(punch(&s, "333333333").await.is_none());
         assert!(other.expect(2000, is_punch).await.is_some(), "empty list was taken");
 
-        // Third request this minute still passes, the fourth is refused like an unknown id.
-        other.refresh().await;
-        assert!(punch(&s, "333333333").await.is_none());
-        assert!(other.expect(2000, is_punch).await.is_some());
-        assert!(not_exist(&punch(&s, "333333333").await), "rate limit not applied");
-        assert!(other.expect(1000, is_punch).await.is_none());
+        // Y2: only failures count. Past the limit of 3 failures, a listed online target is still
+        // reached: forged failures cannot lock a real source out.
+        for _ in 0..5 {
+            assert!(not_exist(&punch(&s, "999999999").await));
+        }
+        for _ in 0..4 {
+            other.refresh().await;
+            assert!(punch(&s, "333333333").await.is_none());
+            assert!(other.expect(2000, is_punch).await.is_some(), "listed target was limited");
+        }
     });
 }

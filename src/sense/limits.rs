@@ -4,7 +4,7 @@
 //! - `UuidRegistry`: hbbr's list of relay uuids hbbs authorized (K6).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -12,22 +12,69 @@ use std::{
 /// Hard cap for every table: a flood can evict old entries, never grow memory without bound.
 pub const MAX_ENTRIES: usize = 100_000;
 
-/// Makes room for one entry: drops expired entries, then the oldest ones (never the whole table).
-fn make_room<K: Clone + Eq + std::hash::Hash, V>(
-    map: &mut HashMap<K, V>,
+/// A capped map that remembers insertion order (Y1). When full, the oldest entry goes in O(1)
+/// (amortized): no scan of the table under the lock, whatever the flood.
+pub struct AgedMap<K, V> {
     cap: usize,
-    at: impl Fn(&V) -> Instant,
-    alive: impl Fn(&V) -> bool,
-) {
-    if map.len() < cap {
-        return;
+    next: u64,
+    map: HashMap<K, (V, u64)>,
+    /// Insertion order; an entry whose generation no longer matches the map is stale.
+    order: VecDeque<(K, u64)>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V> AgedMap<K, V> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            next: 0,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
     }
-    map.retain(|_, v| alive(v));
-    while map.len() >= cap {
-        let Some(oldest) = map.iter().min_by_key(|(_, v)| at(v)).map(|(k, _)| k.clone()) else {
-            return;
-        };
-        map.remove(&oldest);
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn contains_key(&self, k: &K) -> bool {
+        self.map.contains_key(k)
+    }
+
+    pub fn get(&self, k: &K) -> Option<&V> {
+        self.map.get(k).map(|(v, _)| v)
+    }
+
+    pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+        self.map.get_mut(k).map(|(v, _)| v)
+    }
+
+    pub fn remove(&mut self, k: &K) -> Option<V> {
+        self.map.remove(k).map(|(v, _)| v)
+    }
+
+    /// Inserts (or replaces, moving it to the newest place); drops the oldest entries when full.
+    pub fn insert(&mut self, k: K, v: V) {
+        if !self.map.contains_key(&k) {
+            while self.map.len() >= self.cap {
+                let Some((old, gen)) = self.order.pop_front() else {
+                    break;
+                };
+                if self.map.get(&old).map(|(_, g)| *g) == Some(gen) {
+                    self.map.remove(&old);
+                }
+            }
+        }
+        let gen = self.next;
+        self.next += 1;
+        self.map.insert(k.clone(), (v, gen));
+        self.order.push_back((k, gen));
+        // Stale order entries (removed or replaced keys) are dropped once they outnumber the
+        // live ones; at least as many inserts pay for each pass, so it stays O(1) amortized.
+        if self.order.len() > 2 * self.map.len() + 64 {
+            let map = &self.map;
+            self.order
+                .retain(|(k, g)| map.get(k).map_or(false, |(_, mg)| mg == g));
+        }
     }
 }
 
@@ -49,8 +96,7 @@ pub fn ip_key(ip: IpAddr) -> IpAddr {
 pub struct RateLimiter {
     limit: u32,
     window: Duration,
-    cap: usize,
-    map: HashMap<IpAddr, (Instant, u32)>,
+    map: AgedMap<IpAddr, (Instant, u32)>,
 }
 
 impl RateLimiter {
@@ -62,8 +108,7 @@ impl RateLimiter {
         Self {
             limit,
             window,
-            cap: cap.max(1),
-            map: HashMap::new(),
+            map: AgedMap::new(cap),
         }
     }
 
@@ -71,10 +116,11 @@ impl RateLimiter {
     pub fn hit(&mut self, ip: IpAddr, now: Instant) -> bool {
         let key = ip_key(ip);
         if !self.map.contains_key(&key) {
-            let window = self.window;
-            make_room(&mut self.map, self.cap, |v| v.0, |v| now.duration_since(v.0) < window);
+            self.map.insert(key, (now, 0));
         }
-        let e = self.map.entry(key).or_insert((now, 0));
+        let Some(e) = self.map.get_mut(&key) else {
+            return true;
+        };
         if now.duration_since(e.0) >= self.window {
             *e = (now, 0);
         }
@@ -97,22 +143,18 @@ pub struct PendingRelay {
 
 pub struct PendingRelays {
     ttl: Duration,
-    map: HashMap<SocketAddr, PendingRelay>,
+    map: AgedMap<SocketAddr, PendingRelay>,
 }
 
 impl PendingRelays {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            map: HashMap::new(),
+            map: AgedMap::new(MAX_ENTRIES),
         }
     }
 
     pub fn note(&mut self, from: SocketAddr, target: &str, uuid: Option<&str>, now: Instant) {
-        if !self.map.contains_key(&from) {
-            let ttl = self.ttl;
-            make_room(&mut self.map, MAX_ENTRIES, |p| p.at, |p| now.duration_since(p.at) < ttl);
-        }
         self.map.insert(
             from,
             PendingRelay {
@@ -195,16 +237,20 @@ pub fn is_relay_uuid(u: &str) -> bool {
 /// hbbr: uuids hbbs authorized. Each opens at most two connections (the two ends) for `ttl`.
 pub struct UuidRegistry {
     ttl: Duration,
-    map: HashMap<String, (Instant, u8)>,
+    map: AgedMap<String, (Instant, u8)>,
 }
 
 pub const USES_PER_UUID: u8 = 2;
 
 impl UuidRegistry {
     pub fn new(ttl: Duration) -> Self {
+        Self::with_cap(ttl, MAX_ENTRIES)
+    }
+
+    pub fn with_cap(ttl: Duration, cap: usize) -> Self {
         Self {
             ttl,
-            map: HashMap::new(),
+            map: AgedMap::new(cap),
         }
     }
 
@@ -212,25 +258,23 @@ impl UuidRegistry {
         if !is_relay_uuid(uuid) {
             return;
         }
-        if !self.map.contains_key(uuid) {
-            let ttl = self.ttl;
-            make_room(&mut self.map, MAX_ENTRIES, |v| v.0, |v| now.duration_since(v.0) < ttl);
-        }
         self.map.insert(uuid.to_owned(), (now, USES_PER_UUID));
     }
 
     /// Uses one of the uuid's openings; false when unknown, expired or used up.
     pub fn consume(&mut self, uuid: &str, now: Instant) -> bool {
-        let Some((at, left)) = self.map.get_mut(uuid) else {
+        let key = uuid.to_owned();
+        let ttl = self.ttl;
+        let Some((at, left)) = self.map.get_mut(&key) else {
             return false;
         };
-        if now.duration_since(*at) >= self.ttl || *left == 0 {
-            self.map.remove(uuid);
+        if now.duration_since(*at) >= ttl || *left == 0 {
+            self.map.remove(&key);
             return false;
         }
         *left -= 1;
         if *left == 0 {
-            self.map.remove(uuid);
+            self.map.remove(&key);
         }
         true
     }
@@ -290,6 +334,63 @@ mod tests {
         assert!(r.hit(ip("1.0.0.4"), t0 + Duration::from_secs(3)));
         assert!(!r.hit(ip("1.0.0.3"), t0 + Duration::from_secs(3)));
         assert!(!r.hit(ip("1.0.0.2"), t0 + Duration::from_secs(3)));
+    }
+
+    /// Y1: inserting into a full table costs O(1), not a scan of the table. The old code took
+    /// about 2·10⁹ steps for this (minutes); the bound holds even in a debug build.
+    #[test]
+    fn full_tables_take_new_keys_fast() {
+        let t0 = Instant::now();
+        let started = Instant::now();
+        let n = MAX_ENTRIES as u32 + 10_000;
+        let mut r = RateLimiter::new(1, Duration::from_secs(60));
+        for i in 0..n {
+            r.hit(IpAddr::V4(std::net::Ipv4Addr::from(i)), t0);
+        }
+        assert_eq!(r.map.len(), MAX_ENTRIES);
+        let mut p = PendingRelays::new(Duration::from_secs(30));
+        for i in 0..n {
+            let a = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::from(i)), 1);
+            p.note(a, "111", None, t0);
+        }
+        assert_eq!(p.len(), MAX_ENTRIES);
+        let mut u = UuidRegistry::new(Duration::from_secs(60));
+        for i in 0..n {
+            u.authorize(&format!("uuid-{i:08}"), t0);
+        }
+        assert_eq!(u.map.len(), MAX_ENTRIES);
+        // The oldest went, the newest stayed.
+        assert!(!u.consume("uuid-00000000", t0));
+        assert!(u.consume(&format!("uuid-{:08}", n - 1), t0));
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "full-table inserts too slow: {took:?}");
+    }
+
+    #[test]
+    fn aged_map_skips_stale_order_and_stays_small() {
+        let mut m = AgedMap::new(2);
+        m.insert("a", 1);
+        m.insert("b", 2);
+        // "a" replaced: it is now the newest, so "b" goes first.
+        m.insert("a", 3);
+        m.insert("c", 4);
+        assert_eq!(m.get(&"a"), Some(&3));
+        assert!(m.get(&"b").is_none());
+        // Removed and re-added keys are not evicted by a stale order entry; order stays bounded.
+        let t0 = Instant::now();
+        let mut u = UuidRegistry::with_cap(Duration::from_secs(60), 4);
+        for i in 0..10_000 {
+            let id = format!("uuid-{:08}", i % 3);
+            u.authorize(&id, t0);
+            assert!(u.consume(&id, t0));
+            assert!(u.consume(&id, t0));
+        }
+        u.authorize("uuid-keep-0001", t0);
+        for i in 0..3 {
+            u.authorize(&format!("uuid-{i:08}"), t0);
+        }
+        assert!(u.consume("uuid-keep-0001", t0));
+        assert!(u.map.order.len() <= 2 * u.map.len() + 65);
     }
 
     #[test]

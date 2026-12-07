@@ -276,6 +276,19 @@ impl HbbsGate {
     }
 
     /// `Some(listed)` when a list is loaded, `None` before the first valid list.
+    /// O3 / Y2: counts one failed punch / relay request from `from`; false once over the limit.
+    fn count_failure(&self, from: SocketAddr) -> bool {
+        let ok = self
+            .requests
+            .lock()
+            .map(|mut r| r.hit(from.ip(), Instant::now()))
+            .unwrap_or(true);
+        if !ok {
+            bump(&self.stats.requests_limited);
+        }
+        ok
+    }
+
     fn listed(&self, id: &str) -> Option<bool> {
         self.current().map(|l| l.contains(id))
     }
@@ -549,21 +562,14 @@ pub fn shrinks_too_much(current: Option<usize>, new: usize) -> bool {
 }
 
 /// K5: may hbbs pass a punch-hole / relay request on to `id`? Off → always.
+/// A listed target is never rate limited (Y2): only failures count, so requests forged from an
+/// office address cannot lock its real connections out.
 pub fn target_allowed(kind: Kind, id: &str, from: SocketAddr) -> bool {
     let Some(g) = hbbs() else { return true };
-    // O3: listed ids and their online state must not be enumerable through punch / relay requests.
-    let within_rate = g
-        .requests
-        .lock()
-        .map(|mut r| r.hit(from.ip(), Instant::now()))
-        .unwrap_or(true);
-    if !within_rate {
-        bump(&g.stats.requests_limited);
-        return g.cfg.mode == Mode::Warn;
-    }
     if g.listed(id) == Some(true) {
         return true;
     }
+    g.count_failure(from);
     bump(match kind {
         Kind::Punch => &g.stats.punch_denied,
         Kind::Relay => &g.stats.relay_denied,
@@ -579,6 +585,18 @@ pub fn target_allowed(kind: Kind, id: &str, from: SocketAddr) -> bool {
         );
     }
     g.cfg.mode == Mode::Warn
+}
+
+/// O3 / Y2: a listed target was not reachable (offline or never registered). Counts the failure;
+/// true when the answer must look like an unknown id, so that past the limit a source can no
+/// longer tell "listed but offline" from "not listed" (no enumeration). Off → false.
+pub fn failed_request(from: SocketAddr, id: &str) -> bool {
+    let Some(g) = hbbs() else { return false };
+    if g.listed(id) != Some(true) {
+        // Already counted by `target_allowed` (yalniz-uyar lets unlisted requests through).
+        return false;
+    }
+    !g.count_failure(from) && g.cfg.mode == Mode::Enforce
 }
 
 /// SR-3: rate limit per source network. Off → always.

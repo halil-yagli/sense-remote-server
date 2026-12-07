@@ -508,6 +508,9 @@ impl RendezvousServer {
                         msg_out.set_request_relay(rf);
                         let peer_addr = peer.read().await.socket_addr;
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                    } else {
+                        // Sense Remote: O3/Y2 — relay to an unknown peer counts as a failure.
+                        crate::sense::failed_request(addr, &rf.id);
                     }
                     return true;
                 }
@@ -727,9 +730,15 @@ impl RendezvousServer {
                 (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
             };
             if elapsed >= REG_TIMEOUT {
+                // Sense Remote: O3/Y2 — count the failure; past the limit offline looks unknown.
+                let failure = if crate::sense::failed_request(addr, &id) {
+                    punch_hole_response::Failure::ID_NOT_EXIST
+                } else {
+                    punch_hole_response::Failure::OFFLINE
+                };
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
-                    failure: punch_hole_response::Failure::OFFLINE.into(),
+                    failure: failure.into(),
                     ..Default::default()
                 });
                 return Ok((msg_out, None));
@@ -799,6 +808,8 @@ impl RendezvousServer {
             }
             Ok((msg_out, Some(peer_addr)))
         } else {
+            // Sense Remote: O3/Y2 — a listed id that never registered counts as a failure.
+            crate::sense::failed_request(addr, &id);
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
