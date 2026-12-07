@@ -12,6 +12,25 @@ use std::{
 /// Hard cap for every table: a flood can evict old entries, never grow memory without bound.
 pub const MAX_ENTRIES: usize = 100_000;
 
+/// Makes room for one entry: drops expired entries, then the oldest ones (never the whole table).
+fn make_room<K: Clone + Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    cap: usize,
+    at: impl Fn(&V) -> Instant,
+    alive: impl Fn(&V) -> bool,
+) {
+    if map.len() < cap {
+        return;
+    }
+    map.retain(|_, v| alive(v));
+    while map.len() >= cap {
+        let Some(oldest) = map.iter().min_by_key(|(_, v)| at(v)).map(|(k, _)| k.clone()) else {
+            return;
+        };
+        map.remove(&oldest);
+    }
+}
+
 /// Rate limit key: IPv4 address, or the /64 prefix of an IPv6 address (one home network).
 pub fn ip_key(ip: IpAddr) -> IpAddr {
     match ip {
@@ -30,29 +49,32 @@ pub fn ip_key(ip: IpAddr) -> IpAddr {
 pub struct RateLimiter {
     limit: u32,
     window: Duration,
+    cap: usize,
     map: HashMap<IpAddr, (Instant, u32)>,
 }
 
 impl RateLimiter {
     pub fn new(limit: u32, window: Duration) -> Self {
+        Self::with_cap(limit, window, MAX_ENTRIES)
+    }
+
+    pub fn with_cap(limit: u32, window: Duration, cap: usize) -> Self {
         Self {
             limit,
             window,
+            cap: cap.max(1),
             map: HashMap::new(),
         }
     }
 
     /// Counts one request; false when the key is over its limit in the current window.
     pub fn hit(&mut self, ip: IpAddr, now: Instant) -> bool {
-        if self.map.len() >= MAX_ENTRIES {
+        let key = ip_key(ip);
+        if !self.map.contains_key(&key) {
             let window = self.window;
-            self.map
-                .retain(|_, (start, _)| now.duration_since(*start) < window);
-            if self.map.len() >= MAX_ENTRIES {
-                self.map.clear();
-            }
+            make_room(&mut self.map, self.cap, |v| v.0, |v| now.duration_since(v.0) < window);
         }
-        let e = self.map.entry(ip_key(ip)).or_insert((now, 0));
+        let e = self.map.entry(key).or_insert((now, 0));
         if now.duration_since(e.0) >= self.window {
             *e = (now, 0);
         }
@@ -64,6 +86,8 @@ impl RateLimiter {
 /// An allowed punch-hole / relay request, waiting for the target's relay answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRelay {
+    /// The requester's address (the key the relay answer carries back).
+    pub requester: SocketAddr,
     pub target: String,
     /// Set for `RequestRelay` (the requester chose the uuid); `None` after `PunchHoleRequest`
     /// (the target chooses it and sends it in its `RelayResponse`).
@@ -85,16 +109,14 @@ impl PendingRelays {
     }
 
     pub fn note(&mut self, from: SocketAddr, target: &str, uuid: Option<&str>, now: Instant) {
-        if self.map.len() >= MAX_ENTRIES {
+        if !self.map.contains_key(&from) {
             let ttl = self.ttl;
-            self.map.retain(|_, p| now.duration_since(p.at) < ttl);
-            if self.map.len() >= MAX_ENTRIES {
-                self.map.clear();
-            }
+            make_room(&mut self.map, MAX_ENTRIES, |p| p.at, |p| now.duration_since(p.at) < ttl);
         }
         self.map.insert(
             from,
             PendingRelay {
+                requester: from,
                 target: target.to_owned(),
                 uuid: uuid.filter(|u| !u.is_empty()).map(str::to_owned),
                 at: now,
@@ -102,10 +124,19 @@ impl PendingRelays {
         );
     }
 
-    /// The request the relay answer for `requester` belongs to, if still fresh.
-    pub fn take(&mut self, requester: SocketAddr, now: Instant) -> Option<PendingRelay> {
-        let p = self.map.remove(&requester)?;
-        (now.duration_since(p.at) < self.ttl).then_some(p)
+    /// The request the relay answer for `requester` belongs to, if still fresh. It stays in the
+    /// table until `remove` (only a genuine answer removes it).
+    pub fn get(&mut self, requester: SocketAddr, now: Instant) -> Option<PendingRelay> {
+        let p = self.map.get(&requester)?;
+        if now.duration_since(p.at) >= self.ttl {
+            self.map.remove(&requester);
+            return None;
+        }
+        Some(p.clone())
+    }
+
+    pub fn remove(&mut self, requester: SocketAddr) {
+        self.map.remove(&requester);
     }
 
     pub fn len(&self) -> usize {
@@ -181,12 +212,9 @@ impl UuidRegistry {
         if !is_relay_uuid(uuid) {
             return;
         }
-        if self.map.len() >= MAX_ENTRIES {
+        if !self.map.contains_key(uuid) {
             let ttl = self.ttl;
-            self.map.retain(|_, (at, _)| now.duration_since(*at) < ttl);
-            if self.map.len() >= MAX_ENTRIES {
-                self.map.clear();
-            }
+            make_room(&mut self.map, MAX_ENTRIES, |v| v.0, |v| now.duration_since(v.0) < ttl);
         }
         self.map.insert(uuid.to_owned(), (now, USES_PER_UUID));
     }
@@ -237,15 +265,31 @@ mod tests {
     }
 
     #[test]
-    fn pending_is_taken_once_and_expires() {
+    fn pending_stays_until_removed_and_expires() {
         let t0 = Instant::now();
         let a: SocketAddr = "1.1.1.1:1000".parse().unwrap();
         let mut p = PendingRelays::new(Duration::from_secs(30));
         p.note(a, "111", None, t0);
-        assert_eq!(p.take(a, t0).unwrap().target, "111");
-        assert!(p.take(a, t0).is_none());
+        // A forged answer looks it up but does not consume it.
+        assert_eq!(p.get(a, t0).unwrap().target, "111");
+        assert_eq!(p.get(a, t0).unwrap().requester, a);
+        p.remove(a);
+        assert!(p.get(a, t0).is_none());
         p.note(a, "111", Some("u"), t0);
-        assert!(p.take(a, t0 + Duration::from_secs(31)).is_none());
+        assert!(p.get(a, t0 + Duration::from_secs(31)).is_none());
+    }
+
+    #[test]
+    fn full_table_drops_the_oldest_not_everything() {
+        let t0 = Instant::now();
+        let mut r = RateLimiter::with_cap(1, Duration::from_secs(60), 3);
+        assert!(r.hit(ip("1.0.0.1"), t0));
+        assert!(r.hit(ip("1.0.0.2"), t0 + Duration::from_secs(1)));
+        assert!(r.hit(ip("1.0.0.3"), t0 + Duration::from_secs(2)));
+        // A fourth key evicts only the oldest; the others keep their spent budget.
+        assert!(r.hit(ip("1.0.0.4"), t0 + Duration::from_secs(3)));
+        assert!(!r.hit(ip("1.0.0.3"), t0 + Duration::from_secs(3)));
+        assert!(!r.hit(ip("1.0.0.2"), t0 + Duration::from_secs(3)));
     }
 
     #[test]
@@ -256,7 +300,7 @@ mod tests {
             let mut p = PendingRelays::new(Duration::from_secs(30));
             let a: SocketAddr = "9.9.9.9:1".parse().unwrap();
             p.note(a, "111111111", uuid, t0);
-            p.take(a, t0).unwrap()
+            p.get(a, t0).unwrap()
         };
         let host = [ip("::ffff:5.5.5.5")];
         // RequestRelay: uuid from the request, answer from the host's IP.

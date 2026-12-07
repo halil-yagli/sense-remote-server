@@ -514,7 +514,7 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
                     // Sense Remote: K6 — tell hbbr the uuid of a genuine answer to an allowed request.
-                    if let Some(p) = crate::sense::take_relay_request(addr_b) {
+                    if let Some(p) = crate::sense::pending_relay_request(addr_b) {
                         let mut ips = Vec::new();
                         if let Some(peer) = self.pm.get_in_memory(&p.target).await {
                             let peer = peer.read().await;

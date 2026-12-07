@@ -40,12 +40,15 @@ pub const ENV_ISS: &str = "SENSE_ALLOWLIST_ISS";
 pub const ENV_FILE: &str = "SENSE_ALLOWLIST_FILE";
 pub const ENV_INTERVAL: &str = "SENSE_ALLOWLIST_INTERVAL_S";
 pub const ENV_ONLINE_LIMIT: &str = "SENSE_ONLINE_LIMIT_PER_MIN";
+pub const ENV_REQUEST_LIMIT: &str = "SENSE_REQUEST_LIMIT_PER_MIN";
 pub const ENV_UUID_SOCKET: &str = "SENSE_UUID_SOCKET";
 
 const DEFAULT_FILE: &str = "sense-allowlist.json";
 const DEFAULT_UUID_SOCKET: &str = "sense-uuid.sock";
 const DEFAULT_INTERVAL_S: u64 = 60;
 const DEFAULT_ONLINE_LIMIT: u32 = 60;
+/// Punch-hole + relay requests per source network a minute (one connection makes 1-4).
+const DEFAULT_REQUEST_LIMIT: u32 = 120;
 /// Peers looked up per `OnlineRequest`; the rest are reported offline.
 pub const MAX_ONLINE_PEERS: usize = 1_000;
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -112,6 +115,7 @@ pub struct HbbsConfig {
     pub file: PathBuf,
     pub interval: Duration,
     pub online_limit: u32,
+    pub request_limit: u32,
     pub uuid_socket: PathBuf,
 }
 
@@ -175,6 +179,15 @@ impl HbbsConfig {
                 .ok_or(format!("{ENV_ONLINE_LIMIT} must be a positive number"))?,
             None => DEFAULT_ONLINE_LIMIT,
         };
+        let request_limit = match get(ENV_REQUEST_LIMIT) {
+            Some(v) => v
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|s| *s >= 1)
+                .ok_or(format!("{ENV_REQUEST_LIMIT} must be a positive number"))?,
+            None => DEFAULT_REQUEST_LIMIT,
+        };
         Ok(Some(Self {
             mode,
             url: url.to_string(),
@@ -186,6 +199,7 @@ impl HbbsConfig {
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE)),
             interval: Duration::from_secs(interval),
             online_limit,
+            request_limit,
             uuid_socket: uuid_socket_path(&get),
         }))
     }
@@ -214,6 +228,8 @@ struct Stats {
     relay_denied: AtomicU64,
     online_hidden: AtomicU64,
     online_limited: AtomicU64,
+    requests_limited: AtomicU64,
+    list_refused: AtomicU64,
     uuid_ok: AtomicU64,
     uuid_refused: AtomicU64,
     uuid_send_failed: AtomicU64,
@@ -242,6 +258,7 @@ struct HbbsGate {
     cfg: HbbsConfig,
     list: RwLock<Option<Arc<Allowlist>>>,
     online: Mutex<RateLimiter>,
+    requests: Mutex<RateLimiter>,
     pending: Mutex<PendingRelays>,
     uuid_out: Option<uuid_channel::Sender>,
     stats: Stats,
@@ -291,6 +308,7 @@ pub fn hbbs_init() -> ResultType<()> {
     let stored = load_stored(&cfg);
     let gate = HbbsGate {
         online: Mutex::new(RateLimiter::new(cfg.online_limit, Duration::from_secs(60))),
+        requests: Mutex::new(RateLimiter::new(cfg.request_limit, Duration::from_secs(60))),
         pending: Mutex::new(PendingRelays::new(PENDING_TTL)),
         list: RwLock::new(stored.map(Arc::new)),
         uuid_out,
@@ -376,14 +394,20 @@ async fn fetch_once(client: &reqwest::Client, cfg: &HbbsConfig) -> Result<Vec<u8
     if res.content_length().unwrap_or(0) > MAX_BODY as u64 {
         return Err("yanit cok buyuk".to_owned());
     }
-    let body = res
-        .bytes()
+    // Read in chunks and stop at the cap: a compressed body has no trustworthy length.
+    let mut res = res;
+    let mut body = Vec::new();
+    while let Some(chunk) = res
+        .chunk()
         .await
-        .map_err(|e| format!("govde: {}", e.without_url()))?;
-    if body.len() > MAX_BODY {
-        return Err("yanit cok buyuk".to_owned());
+        .map_err(|e| format!("govde: {}", e.without_url()))?
+    {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err("yanit cok buyuk".to_owned());
+        }
+        body.extend_from_slice(&chunk);
     }
-    Ok(body.to_vec())
+    Ok(body)
 }
 
 async fn fetch_loop() {
@@ -391,6 +415,8 @@ async fn fetch_loop() {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
+        // Straight to the panel: an environment proxy never sees the token.
+        .no_proxy()
         .build()
     {
         Ok(c) => c,
@@ -411,6 +437,17 @@ async fn fetch_loop() {
                     last_seq,
                 };
                 match allowlist::verify(&body, &g.cfg.keys, Some(expect)) {
+                    Ok(list)
+                        if shrinks_too_much(g.current().map(|l| l.ids.len()), list.ids.len()) =>
+                    {
+                        failures = 0;
+                        bump(&g.stats.list_refused);
+                        log::warn!(
+                            "Sense izin listesi kurulmadi: {} kimlik (onceki {}); bos ya da yariyi asan kuculme. Son gecerli liste kullaniliyor",
+                            list.ids.len(),
+                            g.current().map(|l| l.ids.len()).unwrap_or(0)
+                        );
+                    }
                     Ok(list) => {
                         if failures > 0 {
                             log::info!("Sense izin listesi: panele yeniden ulasildi");
@@ -474,7 +511,7 @@ async fn hbbs_summary_loop() {
         let pending = g.pending.lock().map(|p| p.len()).unwrap_or(0);
         g.stats.details.store(0, Ordering::Relaxed);
         log::info!(
-            "Sense izin ozeti: kip={} seq={} kimlik={} yas_dk={} eski={} | delik_ret={} aktarma_ret={} cevrimici_gizli={} cevrimici_sinir={} uuid_onay={} uuid_ret={} uuid_iletilemedi={} bekleyen={}",
+            "Sense izin ozeti: kip={} seq={} kimlik={} yas_dk={} eski={} | delik_ret={} aktarma_ret={} istek_sinir={} cevrimici_gizli={} cevrimici_sinir={} uuid_onay={} uuid_ret={} uuid_iletilemedi={} liste_kurulmadi={} bekleyen={}",
             g.cfg.mode.name(),
             seq,
             n,
@@ -482,11 +519,13 @@ async fn hbbs_summary_loop() {
             if stale { "evet" } else { "hayir" },
             take(&g.stats.punch_denied),
             take(&g.stats.relay_denied),
+            take(&g.stats.requests_limited),
             take(&g.stats.online_hidden),
             take(&g.stats.online_limited),
             take(&g.stats.uuid_ok),
             take(&g.stats.uuid_refused),
             take(&g.stats.uuid_send_failed),
+            take(&g.stats.list_refused),
             pending,
         );
         if list.is_none() {
@@ -503,9 +542,25 @@ async fn hbbs_summary_loop() {
     }
 }
 
+/// O5: a signed list that is empty, or loses more than half of the ids, is not installed (a panel
+/// fault must not lock every device out). The operator sees it in the summary and the log.
+pub fn shrinks_too_much(current: Option<usize>, new: usize) -> bool {
+    new == 0 || current.map_or(false, |old| new * 2 < old)
+}
+
 /// K5: may hbbs pass a punch-hole / relay request on to `id`? Off → always.
 pub fn target_allowed(kind: Kind, id: &str, from: SocketAddr) -> bool {
     let Some(g) = hbbs() else { return true };
+    // O3: listed ids and their online state must not be enumerable through punch / relay requests.
+    let within_rate = g
+        .requests
+        .lock()
+        .map(|mut r| r.hit(from.ip(), Instant::now()))
+        .unwrap_or(true);
+    if !within_rate {
+        bump(&g.stats.requests_limited);
+        return g.cfg.mode == Mode::Warn;
+    }
     if g.listed(id) == Some(true) {
         return true;
     }
@@ -559,13 +614,14 @@ pub fn note_relay_request(from: SocketAddr, target: &str, uuid: Option<&str>) {
     }
 }
 
-/// K6: the allowed request a relay answer (addressed to `requester`) belongs to.
-pub fn take_relay_request(requester: SocketAddr) -> Option<PendingRelay> {
+/// K6: the allowed request a relay answer (addressed to `requester`) belongs to. The entry stays
+/// until a genuine answer uses it (a forged answer must not consume the real one).
+pub fn pending_relay_request(requester: SocketAddr) -> Option<PendingRelay> {
     let g = hbbs()?;
     g.pending
         .lock()
         .ok()?
-        .take(hbb_common::try_into_v4(requester), Instant::now())
+        .get(hbb_common::try_into_v4(requester), Instant::now())
 }
 
 /// K6: a relay answer for an allowed request arrived; tell hbbr its uuid if the answer is
@@ -580,6 +636,9 @@ pub fn relay_response(
     let Some(g) = hbbs() else { return };
     match limits::relay_uuid_for(pending, responder.ip(), target_ips, answer_uuid, answer_id) {
         Ok(uuid) => {
+            if let Ok(mut p) = g.pending.lock() {
+                p.remove(pending.requester);
+            }
             bump(&g.stats.uuid_ok);
             match &g.uuid_out {
                 Some(out) => {
@@ -762,6 +821,19 @@ mod tests {
             s.k(),
             base64::encode_config(s.pk.0, base64::URL_SAFE_NO_PAD)
         )
+    }
+
+    #[test]
+    fn list_shrink_rule() {
+        // No list yet: anything but empty is taken.
+        assert!(shrinks_too_much(None, 0));
+        assert!(!shrinks_too_much(None, 1));
+        // Empty, or more than half gone: refused.
+        assert!(shrinks_too_much(Some(10), 0));
+        assert!(shrinks_too_much(Some(10), 4));
+        assert!(!shrinks_too_much(Some(10), 5));
+        assert!(!shrinks_too_much(Some(10), 30));
+        assert!(!shrinks_too_much(Some(1), 1));
     }
 
     #[test]

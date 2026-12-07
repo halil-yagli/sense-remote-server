@@ -515,17 +515,28 @@ async fn relay_end(s: &Server, uuid: &str) -> FramedStream {
 
 /// Two ends with `uuid` at hbbr: does a message cross?
 async fn relay_pairs(s: &Server, uuid: &str) -> bool {
-    let mut b = relay_end(s, uuid).await;
+    let (mut a, mut b) = relay_open(s, uuid).await;
+    crosses(&mut a, &mut b, 42).await
+}
+
+/// Two ends with `uuid` at hbbr (`b` first, as the Host connects first).
+async fn relay_open(s: &Server, uuid: &str) -> (FramedStream, FramedStream) {
+    let b = relay_end(s, uuid).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let mut a = relay_end(s, uuid).await;
+    let a = relay_end(s, uuid).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let ping = msg(|m| m.set_test_nat_request(TestNatRequest { serial: 42, ..Default::default() }));
+    (a, b)
+}
+
+/// Does a message sent on `a` arrive on `b`?
+async fn crosses(a: &mut FramedStream, b: &mut FramedStream, serial: i32) -> bool {
+    let ping = msg(|m| m.set_test_nat_request(TestNatRequest { serial, ..Default::default() }));
     if a.send(&ping).await.is_err() {
         return false;
     }
     match b.next_timeout(5000).await {
         Some(Ok(bytes)) => matches!(parse(&bytes),
-            Some(rendezvous_message::Union::TestNatRequest(t)) if t.serial == 42),
+            Some(rendezvous_message::Union::TestNatRequest(t)) if t.serial == serial),
         _ => false,
     }
 }
@@ -731,5 +742,80 @@ fn liste_hic_yoksa_uygula_reddeder() {
         let mut host = Peer::register(&s, LISTED).await;
         assert!(not_exist(&punch(&s, LISTED).await));
         assert!(host.expect(1000, is_punch).await.is_none());
+    });
+}
+
+/// D7: a relay already running survives a list change that drops its Host.
+#[test]
+fn kurulu_aktarma_liste_degisince_surer() {
+    rt().block_on(async {
+        let signer = Signer::new();
+        let panel = Panel::start(signer.fresh(1, &[LISTED, "333333333"]), 200).await;
+        let s = Server::start("surer", 5, "uygula", &panel.url(), &signer.keys_env(), &[], None);
+        s.wait_for_list();
+        let mut host = Peer::register(&s, LISTED).await;
+        let mut controller = request_relay(&s, LISTED, UUID_A).await;
+        let rr = match host.expect(2000, is_relay_request).await {
+            Some(rendezvous_message::Union::RequestRelay(rr)) => rr,
+            other => panic!("host got no relay request: {other:?}"),
+        };
+        answer_relay(&s, &rr).await;
+        let _ = controller.next_timeout(2000).await;
+        let (mut a, mut b) = relay_open(&s, UUID_A).await;
+        assert!(crosses(&mut a, &mut b, 1).await, "relay did not pair");
+
+        // Same size, the Host is gone from the list.
+        panel.serve(signer.fresh(2, &["333333333", "444444444"]), 200);
+        let t = Instant::now();
+        loop {
+            host.refresh().await;
+            if not_exist(&punch(&s, LISTED).await) {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(15), "new list not taken");
+        }
+        assert!(crosses(&mut a, &mut b, 2).await, "running relay was cut");
+        assert!(crosses(&mut b, &mut a, 3).await, "running relay was cut (other way)");
+    });
+}
+
+/// O3: punch / relay requests are rate limited per IP. O5: an empty or halved list is not taken.
+#[test]
+fn istek_siniri_ve_kuculen_liste() {
+    rt().block_on(async {
+        let signer = Signer::new();
+        let ids = [LISTED, "333333333", "444444444"];
+        let panel = Panel::start(signer.fresh(1, &ids), 200).await;
+        let s = Server::start(
+            "sinir",
+            6,
+            "uygula",
+            &panel.url(),
+            &signer.keys_env(),
+            &[("SENSE_REQUEST_LIMIT_PER_MIN", "3")],
+            None,
+        );
+        s.wait_for_list();
+        let mut other = Peer::register(&s, "333333333").await;
+
+        // 3 → 1 ids: more than half gone, not taken; "333333333" stays reachable.
+        panel.serve(signer.fresh(2, &[LISTED]), 200);
+        assert!(s.log_has("hbbs.log", "Sense izin listesi kurulmadi").await);
+        assert!(punch(&s, "333333333").await.is_none());
+        assert!(other.expect(2000, is_punch).await.is_some(), "halved list was taken");
+
+        // Empty list: not taken either.
+        panel.serve(signer.fresh(3, &[]), 200);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        other.refresh().await;
+        assert!(punch(&s, "333333333").await.is_none());
+        assert!(other.expect(2000, is_punch).await.is_some(), "empty list was taken");
+
+        // Third request this minute still passes, the fourth is refused like an unknown id.
+        other.refresh().await;
+        assert!(punch(&s, "333333333").await.is_none());
+        assert!(other.expect(2000, is_punch).await.is_some());
+        assert!(not_exist(&punch(&s, "333333333").await), "rate limit not applied");
+        assert!(other.expect(1000, is_punch).await.is_none());
     });
 }

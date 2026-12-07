@@ -15,7 +15,8 @@ var; her biri `// Sense Remote:` yorumuyla işaretli.
   `OnlineRequest` kaynak IP başına hız sınırlıdır.
 - **hbbr** yalnız hbbs'in bildirdiği aktarma `uuid`'lerini eşleştirir (aynı makinede, Unix soketi).
 - Liste alınamazsa ya da reddedilirse son geçerli liste kullanılır; liste 24 saatten eskiyse
-  günlüğe uyarı yazılır.
+  günlüğe uyarı yazılır. Boş liste ya da yarıdan fazla küçülen liste kurulmaz (uyarı).
+- Delik açma ve aktarma istekleri de IP başına (IPv6'da /64) hız sınırlıdır.
 
 ## Ayarlar (ortam değişkenleri)
 
@@ -30,6 +31,7 @@ var; her biri `// Sense Remote:` yorumuyla işaretli.
 | `SENSE_ALLOWLIST_FILE` | Son geçerli listenin dosyası (varsayılan `sense-allowlist.json`) |
 | `SENSE_ALLOWLIST_INTERVAL_S` | Çekme aralığı, sn (varsayılan 60) |
 | `SENSE_ONLINE_LIMIT_PER_MIN` | IP başına dakikada `OnlineRequest` (varsayılan 60) |
+| `SENSE_REQUEST_LIMIT_PER_MIN` | IP başına dakikada delik açma + aktarma isteği (varsayılan 120) |
 | `SENSE_UUID_SOCKET` | hbbs → hbbr kanalı (varsayılan `sense-uuid.sock`; ikisinde aynı) |
 
 Bu depoda sır yok: belirteç yalnız sunucuda, şifre yöneticisinden yazılır; test anahtarları her
