@@ -307,6 +307,17 @@ impl Server {
     fn log(&self, name: &str) -> String {
         std::fs::read_to_string(self.dir.join(name)).unwrap_or_default()
     }
+
+    /// The services log asynchronously: wait up to 10 s for a line.
+    async fn log_has(&self, name: &str, needle: &str) -> bool {
+        for _ in 0..100 {
+            if self.log(name).contains(needle) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
 }
 
 impl Drop for Server {
@@ -641,8 +652,7 @@ fn yalniz_uyar_hicbir_seyi_engellemez() {
         assert_eq!(online(&s, &[UNLISTED]).await, Some(vec![true]));
         assert!(relay_pairs(&s, UUID_C).await, "warn mode must not refuse");
         // The would-be refusals are logged.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(s.log("hbbs.log").contains("reddedilirdi"));
+        assert!(s.log_has("hbbs.log", "reddedilirdi").await);
     });
 }
 
@@ -672,8 +682,9 @@ fn imza_bozuk_ya_da_eski_seq_liste_reddedilir() {
         panel.serve(signer.fresh(4, &[LISTED, UNLISTED]), 200);
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(not_exist(&punch(&s, UNLISTED).await));
-        assert!(s.log("hbbs.log").contains("reddedildi (bad_signature)")
-            || s.log("hbbs.log").contains("bad_signature"));
+        assert!(s.log_has("hbbs.log", "bad_signature").await);
+        assert!(s.log_has("hbbs.log", "unknown_key").await);
+        assert!(s.log_has("hbbs.log", "replayed").await);
 
         // A newer valid list is taken.
         panel.serve(signer.fresh(6, &[LISTED, UNLISTED]), 200);
@@ -707,7 +718,7 @@ fn panel_yoksa_eski_son_gecerli_liste_kullanilir() {
         assert!(host.expect(2000, is_punch).await.is_some(), "stale list not used");
         assert!(not_exist(&punch(&s, UNLISTED).await));
         assert!(stranger.expect(1000, is_punch).await.is_none());
-        assert!(s.log("hbbs.log").contains("(ESKI)"));
+        assert!(s.log_has("hbbs.log", "(ESKI)").await);
     });
 }
 
